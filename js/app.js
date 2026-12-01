@@ -153,7 +153,7 @@
       a.playbackRate = rate;
       a.preservesPitch = true;
       currentAudio = a;
-      a.onended = a.onerror = () => { URL.revokeObjectURL(url); resolve(); };
+      a.onended = a.onerror = () => { URL.revokeObjectURL(url); resolve(isFinite(a.duration) ? a.duration / rate : null); };
       a.play().catch(() => resolve());
     });
   }
@@ -339,8 +339,8 @@
         ${lesson.verbs ? `<table class="table">${lesson.verbs.map((v) => `<tr><td><b>${esc(v.forms)}</b></td><td class="muted">${esc(v.pt)}</td></tr>`).join("")}</table>` : ""}
       </details>`;
     }
-    if (lesson.text && lesson.text.length) {
-      header += `<details class="card grammar reading" open><summary>${esc(lesson.textTitle || "Texto da lição")}</summary>
+    if (lesson.text && lesson.text.length && sectionMode(sec) !== "read") {
+      header += `<details class="card grammar reading"${lesson.sections.some((s) => sectionMode(s) === "read") ? "" : " open"}><summary>${esc(lesson.textTitle || "Texto da lição")}</summary>
         ${lesson.text.map((p) => `<p>${esc(p)}</p>`).join("")}
         ${lesson.notes && lesson.notes.length ? `<p class="muted small">${lesson.notes.map(esc).join("<br>")}</p>` : ""}
       </details>`;
@@ -382,6 +382,7 @@
     const { lesson, sec } = currentSection();
     if (!lesson || !sec || lesson.id === CUSTOM_ID) { board.classList.add("hidden"); return; }
     const mode = sectionMode(sec);
+    if (mode === "read") { renderReadBoard(board, lesson, sec); return; }
     const best = bestScores();
     const items = sec.items.map((it, j) => ({ it, j, sid: sentenceId(lesson.id, pos.section, it, j) }));
     const done = items.filter((x) => (best[x.sid] || 0) >= settings.pass);
@@ -398,6 +399,402 @@
         <span class="ck">✓</span><span class="bt">${esc(x.it.en)}</span>${mode === "write" && (best[x.sid + "~say"] || 0) >= settings.pass ? `<span class="mic" title="Pronúncia aprovada">🎙</span>` : ""}</li>`).join("") || `<li class="empty muted small">As frases que você acertar aparecem aqui.</li>`}</ol>`;
     board.classList.remove("hidden");
     $$("#doneBoard li[data-j]").forEach((li) => li.addEventListener("click", () => { pos.index = +li.dataset.j; savePos(); stopAudio(); renderSentence(); }));
+  }
+
+
+  // ================================================================ reading aloud (conversation texts)
+  // Flow: 1) listen to the whole text while reading along  2) record your own reading  3) feedback on
+  // accuracy, pace (words per minute), pauses and hesitations; with the Microsoft engine also
+  // pronunciation, fluency and intonation scores, and pauses in the wrong place.
+  const readKey = () => `${currentSection().lesson.id}:${pos.section}`;
+  const readSid = () => sentenceId(currentSection().lesson.id, pos.section, currentSection().sec.items[0], 0);
+  const fmtTime = (s) => `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, "0")}`;
+
+  // Display tokens that line up 1:1 with Compare's tokens (hyphenated words count as two).
+  function readTokens(text) {
+    const out = [];
+    for (const w of String(text).split(/\s+/).filter(Boolean))
+      for (const part of w.split(/(?<=[—–-])/)) {
+        if (!part.replace(/[—–-]/g, "")) { if (out.length) out[out.length - 1] += part; }
+        else out.push(part);
+      }
+    return out;
+  }
+  function readSpans(text, statuses, marks, offset = 0) {
+    return readTokens(text).map((w, i) => {
+      const k = offset + i;
+      const st = statuses ? statuses[k] || "" : "";
+      const mk = marks && marks[k] ? `<i class="brk ${marks[k].cls}" title="${esc(marks[k].title)}">${marks[k].sym}</i>` : "";
+      return `${mk}<span class="w ${st}" data-w="${esc(w)}">${esc(w)}</span>${/[—–-]$/.test(w) ? "" : " "}`;
+    }).join("");
+  }
+
+  function renderReadCard(sec, statuses, marks) {
+    const card = $("#sentenceCard");
+    $("#counter").innerHTML = `<span class="steps"><b>1</b> Ouça o texto e acompanhe a leitura <b>2</b> Grave você lendo o texto inteiro <b>3</b> Veja o feedback</span>`;
+    card.dataset.mode = "read";
+    $(".toggles").classList.add("hidden");
+    $("#writeBox").classList.add("hidden");
+    $("#targetPt").classList.add("hidden");
+    $("#targetText").classList.remove("blurred");
+    ["#btnPlay", "#btnSlow", "#btnRecord"].forEach((b) => $(b).classList.remove("hidden"));
+    $("#btnRecord").textContent = "● Gravar minha leitura";
+    $("#hint").textContent = "Dica: clique numa palavra para ouvir e salvar nos flashcards.";
+    let off = 0;
+    $("#targetText").innerHTML = sec.items.map((p, i) => {
+      const html = `<p class="para" data-p="${i}">${readSpans(p.en, statuses, marks, off)}</p>`;
+      off += readTokens(p.en).length;
+      return html;
+    }).join("") + (currentSection().lesson.notes ? `<p class="muted small notes">${currentSection().lesson.notes.map(esc).join("<br>")}</p>` : "");
+    bindWordClicks($("#targetText"), { en: sec.items.map((p) => p.en).join(" "), pt: "" });
+  }
+
+  // 1) Listen: the whole text, one paragraph at a time, highlighting where the voice is.
+  let readPlayToken = 0;
+  async function playReading(slow) {
+    const btn = slow ? $("#btnSlow") : $("#btnPlay");
+    if (btn.dataset.playing) { readPlayToken++; stopAudio(); return; }
+    const token = ++readPlayToken;
+    $$("#btnPlay, #btnSlow").forEach((b) => { delete b.dataset.playing; });
+    btn.dataset.playing = "1";
+    const label = btn.textContent; btn.textContent = "■ Parar";
+    const items = currentSection().sec.items;
+    let total = 0, complete = true;
+    for (let i = 0; i < items.length; i++) {
+      if (token !== readPlayToken) { complete = false; break; }
+      $$("#targetText .para").forEach((p) => p.classList.toggle("speaking", +p.dataset.p === i));
+      const t = performance.now();
+      const d = await speak(items[i].en.replace(/^•\s*/, ""), slow);
+      total += typeof d === "number" ? d : (performance.now() - t) / 1000;
+    }
+    if (token !== readPlayToken) complete = false;
+    $$("#targetText .para").forEach((p) => p.classList.remove("speaking"));
+    btn.textContent = label; delete btn.dataset.playing;
+    if (complete && !slow) {
+      const m = store.get("modelDur", {}); m[readKey()] = Math.round(total * 10) / 10; store.set("modelDur", m);
+      toast("Agora é a sua vez: clique em ● Gravar minha leitura e leia o texto inteiro.", 5000);
+    }
+  }
+
+  // 2) Record: Chrome recognition restarts by itself during long readings; the microphone keeps recording.
+  function listenLong(onInterim) {
+    return new Promise(async (resolve, reject) => {
+      let stream;
+      try { stream = await getMic(); } catch (e) { return reject(e); }
+      const chunks = [];
+      let recorder = null;
+      try { recorder = new MediaRecorder(stream); recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data); recorder.start(1000); } catch { recorder = null; }
+      const t0 = performance.now();
+      const sessions = [];
+      let rec = null, stopped = false, finished = false, error = null, lastHeard = performance.now();
+      const text = () => sessions.flat().filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
+      const finish = () => {
+        if (finished) return; finished = true; clearInterval(timer); recognizing = null;
+        const done = () => resolve({ text: text(), audio: chunks.length ? new Blob(chunks, { type: recorder?.mimeType || "audio/webm" }) : null, error, seconds: (performance.now() - t0) / 1000 });
+        if (recorder && recorder.state !== "inactive") { recorder.onstop = done; recorder.stop(); } else done();
+      };
+      const stop = () => { if (stopped) return; stopped = true; try { rec.stop(); } catch { finish(); } };
+      const startRec = () => {
+        rec = new SR(); rec.lang = "en-US"; rec.continuous = true; rec.interimResults = true; rec.maxAlternatives = 1;
+        const local = []; sessions.push(local);
+        rec.onresult = (e) => {
+          let interim = "";
+          for (let i = e.resultIndex; i < e.results.length; i++) {
+            const r = e.results[i];
+            if (r.isFinal) local[i] = r[0].transcript.trim(); else interim += r[0].transcript;
+          }
+          lastHeard = performance.now();
+          onInterim && onInterim((text() + " " + interim).trim());
+        };
+        rec.onerror = (e) => { if (e.error !== "no-speech" && e.error !== "aborted") error = e.error; };
+        rec.onend = () => { if (!stopped && !error) { try { startRec(); return; } catch {} } finish(); };
+        rec.start();
+      };
+      const timer = setInterval(() => { if (performance.now() - lastHeard > 10000) stop(); }, 500);
+      recognizing = { stop };
+      try { startRec(); } catch (e) { error = e.message; finish(); }
+    });
+  }
+
+  // Microsoft: continuous pronunciation assessment of the whole text, with prosody.
+  async function assessReadingAzure(text, onInterim) {
+    const SDK = await loadSpeechSDK();
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const chunks = []; let recorder = null;
+    try { recorder = new MediaRecorder(stream); recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data); recorder.start(1000); } catch { recorder = null; }
+    const speechConfig = SDK.SpeechConfig.fromSubscription(settings.azureKey, settings.azureRegion);
+    speechConfig.speechRecognitionLanguage = "en-US";
+    const pa = new SDK.PronunciationAssessmentConfig(text, SDK.PronunciationAssessmentGradingSystem.HundredMark, SDK.PronunciationAssessmentGranularity.Phoneme, true);
+    pa.phonemeAlphabet = "IPA";
+    try { pa.enableProsodyAssessment = true; } catch {}
+    const rec = new SDK.SpeechRecognizer(speechConfig, SDK.AudioConfig.fromStreamInput(stream));
+    pa.applyTo(rec);
+    const segs = []; let partial = "", err = null, lastHeard = performance.now(), stopFn = () => {};
+    const t0 = performance.now();
+    rec.recognizing = (_s, e) => { partial = e.result.text; lastHeard = performance.now(); onInterim && onInterim((segs.map((s) => s.text).join(" ") + " " + partial).trim()); };
+    rec.recognized = (_s, e) => {
+      partial = "";
+      if (e.result.reason !== SDK.ResultReason.RecognizedSpeech) return;
+      try {
+        const j = JSON.parse(e.result.properties.getProperty(SDK.PropertyId.SpeechServiceResponse_JsonResult));
+        const nb = (j.NBest || [])[0];
+        if (nb) segs.push({ text: e.result.text, scores: nb.PronunciationAssessment || {}, words: nb.Words || [] });
+      } catch {}
+    };
+    rec.canceled = (_s, e) => {
+      if (e.reason === SDK.CancellationReason.Error) err = /401|auth/i.test(e.errorDetails || "") ? "chave ou região do Azure inválida" : (e.errorDetails || "erro na Microsoft");
+      stopFn();
+    };
+    await new Promise((res, rej) => rec.startContinuousRecognitionAsync(res, (e) => rej(new Error(e))));
+    return new Promise((resolve) => {
+      let stopped = false;
+      const timer = setInterval(() => { if (performance.now() - lastHeard > 10000) stopFn(); }, 500);
+      stopFn = () => {
+        if (stopped) return; stopped = true; clearInterval(timer);
+        const end = async () => {
+          try { rec.close(); } catch {}
+          const audio = await new Promise((res) => {
+            if (!recorder || recorder.state === "inactive") return res(chunks.length ? new Blob(chunks) : null);
+            recorder.onstop = () => res(new Blob(chunks, { type: recorder.mimeType || "audio/webm" }));
+            recorder.stop();
+          });
+          stream.getTracks().forEach((t) => t.stop());
+          recognizing = null;
+          resolve({ segs, err, audio, text: segs.map((s) => s.text).join(" "), seconds: (performance.now() - t0) / 1000 });
+        };
+        rec.stopContinuousRecognitionAsync(end, end);
+      };
+      recognizing = { stop: () => stopFn() };
+    });
+  }
+
+  // Where the voice is and where the silences are, from the recording itself.
+  async function analyzeSpeech(blob) {
+    try {
+      const ctx = new (window.OfflineAudioContext || window.webkitOfflineAudioContext)(1, 44100, 44100);
+      const buf = await ctx.decodeAudioData(await blob.arrayBuffer());
+      const data = buf.getChannelData(0), sr = buf.sampleRate, hop = Math.round(sr * 0.02);
+      const rms = [];
+      for (let i = 0; i + hop <= data.length; i += hop) {
+        let s = 0; for (let k = i; k < i + hop; k++) s += data[k] * data[k];
+        rms.push(Math.sqrt(s / hop));
+      }
+      if (rms.length < 10) return null;
+      const sorted = [...rms].sort((a, b) => a - b);
+      const q = (p) => sorted[Math.min(sorted.length - 1, Math.floor(p * sorted.length))];
+      const noise = q(0.1), loud = q(0.95);
+      if (loud < 0.003) return null;
+      const thr = noise + 0.15 * (loud - noise);
+      const voiced = rms.map((v) => v > thr);
+      const first = voiced.indexOf(true), last = voiced.lastIndexOf(true);
+      if (first < 0) return null;
+      const pauses = [];
+      let run = 0;
+      for (let i = first; i <= last; i++) {
+        if (!voiced[i]) run++;
+        else { if (run * 0.02 >= 0.3) pauses.push({ at: (i - run - first) * 0.02, len: run * 0.02 }); run = 0; }
+      }
+      const span = (last - first + 1) * 0.02;
+      const bars = 140, step = (last - first + 1) / bars, env = [];
+      for (let b = 0; b < bars; b++) {
+        const a = Math.floor(first + b * step), z = Math.max(a + 1, Math.floor(first + (b + 1) * step));
+        let m = 0, v = 0; for (let i = a; i < z; i++) { m = Math.max(m, rms[i]); if (voiced[i]) v++; }
+        env.push({ h: Math.min(1, m / loud), voiced: v / (z - a) > 0.3 });
+      }
+      return { span, pauses, env };
+    } catch (e) { return null; }
+  }
+
+  // Azure words -> display statuses + markers for pauses in the wrong place.
+  function azureReading(text, az) {
+    const words = az.segs.flatMap((s) => s.words);
+    const ref = words.filter((w) => w.PronunciationAssessment?.ErrorType !== "Insertion");
+    const cmp = Compare.compare(text, az.text);
+    const statuses = cmp.tokens.map((t) => t.status);
+    const marks = {};
+    const wordIdx = []; cmp.tokens.forEach((t, i) => { if (t.status !== "punct") wordIdx.push(i); });
+    let breaks = 0, missingBreaks = 0, monotone = 0, mispronounced = [];
+    const aligned = ref.length === wordIdx.length;
+    if (aligned) {
+      ref.forEach((w, k) => {
+        const i = wordIdx[k], pa = w.PronunciationAssessment || {};
+        const acc = pa.AccuracyScore ?? 0;
+        statuses[i] = pa.ErrorType === "Omission" ? "miss" : acc >= 80 && pa.ErrorType !== "Mispronunciation" ? "ok" : acc >= 60 ? "partial" : "miss";
+        if (statuses[i] !== "ok" && pa.ErrorType !== "Omission") mispronounced.push(Compare.cleanToken(w.Word));
+        const brk = pa.Feedback?.Prosody?.Break?.ErrorTypes || [];
+        if (brk.includes("UnexpectedBreak")) { breaks++; marks[i] = { sym: "‖", cls: "bad", title: "Pausa fora do lugar antes desta palavra" }; }
+        if (brk.includes("MissingBreak")) { missingBreaks++; marks[i] = { sym: "⌃", cls: "miss", title: "Faltou uma pausa aqui (vírgula ou ponto)" }; }
+        if ((pa.Feedback?.Prosody?.Intonation?.ErrorTypes || []).includes("Monotone")) monotone++;
+      });
+    }
+    const weighted = (key) => {
+      let s = 0, n = 0;
+      for (const seg of az.segs) { const v = seg.scores[key]; const c = seg.words.length || 1; if (typeof v === "number") { s += v * c; n += c; } }
+      return n ? Math.round(s / n) : null;
+    };
+    const refCount = wordIdx.length || 1;
+    const omitted = aligned ? ref.filter((w) => w.PronunciationAssessment?.ErrorType === "Omission").length : cmp.tokens.filter((t) => t.status === "miss").length;
+    return {
+      statuses, marks, aligned, breaks, missingBreaks, monotone, mispronounced: [...new Set(mispronounced)].filter(Boolean),
+      scores: { pron: weighted("PronScore"), acc: weighted("AccuracyScore"), flu: weighted("FluencyScore"), pros: weighted("ProsodyScore"),
+        comp: Math.max(0, Math.round(100 * (1 - omitted / refCount))) },
+      cmp,
+    };
+  }
+
+  async function doReadRecord() {
+    const sec = currentSection().sec;
+    const text = sec.items.map((p) => p.en).join(" ");
+    if (!useAzure() && !SR) { toast("Use o Google Chrome para gravar, ou configure a avaliação da Microsoft."); return; }
+    readPlayToken++; stopAudio();
+    const btn = $("#btnRecord");
+    btn.classList.add("recording"); btn.textContent = "■ Terminei";
+    $("#readResult").classList.add("hidden");
+    $("#liveTranscript").textContent = "Pode ler o texto inteiro em voz alta. Clique em ■ Terminei no final.";
+    const live = (t) => { const w = t.split(/\s+/); $("#liveTranscript").textContent = (w.length > 18 ? "… " : "") + w.slice(-18).join(" "); };
+    try {
+      let rec, az = null;
+      if (useAzure()) {
+        rec = await assessReadingAzure(text, live);
+        if (rec.err) throw new Error(rec.err);
+        az = rec;
+      } else {
+        rec = await listenLong(live);
+        if (rec.error && !rec.text) throw new Error(rec.error);
+      }
+      lastRecording = rec.audio;
+      if (!rec.text) { $("#liveTranscript").textContent = "Não ouvi nada. Verifique o microfone e tente de novo."; return; }
+      $("#liveTranscript").textContent = "Analisando a sua leitura…";
+      const an = rec.audio ? await analyzeSpeech(rec.audio) : null;
+      showReadFeedback(sec, text, rec, an, az ? azureReading(text, az) : null);
+    } catch (e) {
+      const msg = e.message === "not-allowed" || e.name === "NotAllowedError" ? "O navegador bloqueou o microfone. Clique no cadeado da barra de endereço e permita o microfone."
+        : e.message === "network" ? "O reconhecimento de voz do Chrome precisa de internet."
+        : "Erro na gravação: " + e.message;
+      $("#liveTranscript").textContent = msg;
+    } finally {
+      recognizing = null;
+      btn.classList.remove("recording"); btn.textContent = "● Gravar minha leitura";
+    }
+  }
+
+  // 3) Feedback.
+  function showReadFeedback(sec, text, rec, an, azr) {
+    $("#liveTranscript").textContent = "";
+    const { lesson } = currentSection();
+    const cmp = azr ? azr.cmp : Compare.compare(text, rec.text);
+    const statuses = azr ? azr.statuses : cmp.tokens.map((t) => t.status);
+    renderReadCard(sec, statuses, azr ? azr.marks : null);
+
+    const refWords = Compare.words(text).length;
+    const spoken = Compare.words(rec.text).length;
+    const span = an ? an.span : rec.seconds;
+    const wpm = span > 1 ? Math.round(spoken / (span / 60)) : 0;
+    const modelSec = store.get("modelDur", {})[readKey()] || null;
+    const modelWpm = modelSec ? Math.round(refWords / (modelSec / 60)) : null;
+    const lo = modelWpm ? Math.round(modelWpm * 0.8) : 120, hi = modelWpm ? Math.round(modelWpm * 1.1) : 165;
+    const pauses = an ? an.pauses.length : null;
+    const long = an ? an.pauses.filter((p) => p.len >= 1.2).length : null;
+    const natural = (text.match(/[,.;:?!]/g) || []).length;
+    const acc = cmp.score;
+    const score = azr && azr.scores.pron != null ? azr.scores.pron : acc;
+
+    // tiles
+    const tile = (v, l, sub) => `<div class="sub"><div class="sub-v">${v}</div><div class="sub-l">${l}</div>${sub ? `<div class="sub-s muted">${sub}</div>` : ""}</div>`;
+    let tiles = tile(`${acc}%`, "Palavras lidas certas", `${refWords} palavras no texto`);
+    tiles += tile(wpm || "–", "Palavras por minuto", modelWpm ? `modelo: ${modelWpm}` : "bom: 120 a 165");
+    if (an) tiles += tile(pauses, "Pausas", `${long} longas · o texto tem ${natural} vírgulas e pontos`);
+    tiles += tile(fmtTime(span), "Tempo de leitura", modelSec ? `modelo: ${fmtTime(modelSec)}` : "ouça o modelo para comparar");
+    if (azr) {
+      const s = azr.scores;
+      const row = (v, l) => v == null ? "" : tile(v, l);
+      tiles += row(s.pron, "Pronúncia (Microsoft)") + row(s.acc, "Precisão dos sons") + row(s.flu, "Fluência") + row(s.pros, "Entonação e ritmo") + row(s.comp, "Completude");
+    }
+
+    // tips, most important first
+    const tips = [];
+    const missedWords = cmp.missed.filter((w) => !COMMON_WORDS.has(w));
+    if (acc < 85) tips.push(`<b>Precisão:</b> ${cmp.tokens.filter((t) => t.status === "miss").length} palavras não foram reconhecidas (em vermelho no texto). Clique nelas para ouvir e treinar.`);
+    if (azr && azr.mispronounced.length) tips.push(`<b>Pronúncia:</b> treine estas palavras: ${azr.mispronounced.slice(0, 10).map((w) => `<button class="pill" data-w="${esc(w)}">🔊 ${esc(w)}</button>`).join(" ")}`);
+    if (wpm && wpm < lo) tips.push(`<b>Ritmo lento:</b> você leu a ${wpm} palavras por minuto${modelWpm ? ` e o modelo a ${modelWpm}` : ""}. Leia em blocos de sentido (ex.: <i>“that he discovered America | by prophecy”</i>), sem parar palavra por palavra.`);
+    else if (wpm > hi) tips.push(`<b>Rápido demais:</b> ${wpm} palavras por minuto${modelWpm ? ` (o modelo leu a ${modelWpm})` : ""}. Diminua um pouco e faça as pausas nas vírgulas e nos pontos.`);
+    else if (wpm) tips.push(`<b>Ritmo bom:</b> ${wpm} palavras por minuto${modelWpm ? `, perto do modelo (${modelWpm})` : ""}.`);
+    if (an) {
+      if (long >= 3) tips.push(`<b>Hesitações:</b> ${long} pausas longas (mais de 1,2 s). Normalmente acontecem antes de uma palavra difícil. Ouça o texto de novo acompanhando a leitura e grave outra vez.`);
+      if (pauses > natural * 1.6 + 2) tips.push(`<b>Pausas demais:</b> ${pauses} pausas para ${natural} vírgulas e pontos. Tente juntar as palavras de cada frase e respirar só na pontuação.`);
+      else if (pauses < natural * 0.5) tips.push(`<b>Poucas pausas:</b> respire nas vírgulas e nos pontos. Isso deixa a leitura mais clara e natural.`);
+      else if (long < 3) tips.push(`<b>Pausas:</b> boa distribuição (${pauses} pausas para ${natural} vírgulas e pontos).`);
+    }
+    if (azr) {
+      if (azr.breaks) tips.push(`<b>Pausas fora do lugar:</b> ${azr.breaks} (marcadas com ‖ no texto).`);
+      if (azr.missingBreaks) tips.push(`<b>Faltou pausa:</b> ${azr.missingBreaks} lugares onde a pontuação pedia uma pausa (marcados com ⌃).`);
+      if (azr.scores.pros != null && azr.scores.pros < 70) tips.push(`<b>Entonação:</b> a leitura saiu pouco variada${azr.monotone ? " (monótona)" : ""}. Suba a voz nas perguntas de sim/não e desça no fim das afirmações.`);
+      if (!azr.aligned) tips.push(`<span class="muted">Não consegui alinhar cada palavra com a avaliação da Microsoft, então as cores do texto vêm da comparação de palavras.</span>`);
+    } else tips.push(`<span class="muted">Para ter nota de cada som, da entonação e das pausas fora do lugar, ative a avaliação da Microsoft em Configurações.</span>`);
+
+    // pause map
+    const map = an ? `<div class="pause-map" title="Cada barra é um pedacinho da sua leitura; os espaços são pausas">${an.env.map((b) => `<span class="${b.voiced ? "v" : "s"}" style="height:${Math.max(6, Math.round(b.h * 100))}%"></span>`).join("")}</div>
+      <div class="muted small">Mapa da sua leitura: barras = voz, espaços = pausas.${long ? ` Pausas longas: ${an.pauses.filter((p) => p.len >= 1.2).map((p) => `${fmtTime(p.at)} (${p.len.toFixed(1)} s)`).join(", ")}.` : ""}</div>` : "";
+
+    let cards = "";
+    // only real misreadings go to the flashcards (a reading stopped halfway would flood them)
+    const toCards = azr && azr.mispronounced.length ? azr.mispronounced.filter((w) => !COMMON_WORDS.has(w)) : acc >= 60 ? missedWords : [];
+    if (settings.autoAdd && toCards.length) {
+      const added = toCards.slice(0, 6).filter((w) => addCard(w, text.slice(0, 200), ""));
+      if (added.length) cards = `<div class="muted small">Enviadas para os flashcards: ${added.map(esc).join(", ")}</div>`;
+    }
+
+    const box = $("#readResult");
+    box.innerHTML = `<div class="read-head"><div class="score-circle ${score >= 90 ? "great" : score >= settings.pass ? "good" : score >= 50 ? "ok" : "low"}"><span>${score}</span><small>${azr && azr.scores.pron != null ? "pronúncia" : "palavras"}</small></div>
+        <div><h4>Feedback da sua leitura</h4><p class="muted small">O texto acima está pintado: verde = certo, amarelo = meio certo, vermelho = não reconhecido.</p></div></div>
+      <div class="subscores read-tiles">${tiles}</div>
+      ${map}
+      <ul class="tips">${tips.map((t) => `<li>${t}</li>`).join("")}</ul>
+      ${cards}
+      <details class="said"><summary>O que o reconhecimento entendeu</summary><p>${esc(rec.text)}</p></details>
+      <div class="controls">
+        <button class="btn" id="rdMine">🔁 Ouvir minha leitura</button>
+        <button class="btn" id="rdModel">▶ Ouvir o modelo</button>
+        <button class="btn record" id="rdAgain">● Gravar de novo</button>
+      </div>`;
+    box.classList.remove("hidden");
+    $$("#readResult .pill").forEach((b) => b.addEventListener("click", () => speak(b.dataset.w, true)));
+    $("#rdMine").disabled = !lastRecording;
+    $("#rdMine").addEventListener("click", () => { if (lastRecording) { stopAudio(); playBlob(lastRecording); } });
+    $("#rdModel").addEventListener("click", () => playReading(false));
+    $("#rdAgain").addEventListener("click", () => doReadRecord());
+
+    // save: one attempt per paragraph (so lesson progress counts), plus the reading history
+    let off = 0;
+    sec.items.forEach((p, j) => {
+      const n = readTokens(p.en).length;
+      const part = statuses.slice(off, off + n).filter((s) => s !== "punct");
+      off += n;
+      const ok = part.filter((s) => s === "ok").length + 0.5 * part.filter((s) => s === "partial").length;
+      const sc = part.length ? Math.round((100 * ok) / part.length) : 0;
+      attempts.push({ t: Date.now(), lesson: lesson.id, sid: sentenceId(lesson.id, pos.section, p, j), target: p.en, said: "", score: sc, missed: [], engine: azr ? "reading-azure" : "reading" });
+    });
+    saveAttempts();
+    const hist = store.get("readings", {}); const key = readSid();
+    (hist[key] = hist[key] || []).unshift({ t: Date.now(), score, acc, wpm, pauses, long, span: Math.round(span), modelWpm, ...(azr ? { pron: azr.scores.pron, flu: azr.scores.flu, pros: azr.scores.pros } : {}) });
+    hist[key] = hist[key].slice(0, 30); store.set("readings", hist);
+    renderLessonList(); renderBoard();
+    const chips = $$("#sectionChips .chip");
+    box.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  function renderReadBoard(board, lesson, sec) {
+    const hist = store.get("readings", {})[readSid()] || [];
+    const best = hist.reduce((m, h) => Math.max(m, h.score), 0);
+    const chip = $(`#sectionChips .chip[data-i="${pos.section}"] .muted`);
+    if (chip) chip.textContent = hist.length ? `${best}%` : "";
+    board.innerHTML = `<h4>Suas leituras</h4>
+      ${hist.length ? `<div class="board-count"><b>${best}</b> melhor nota</div>
+      <div class="bar"><span style="width:${best}%"></span></div>
+      <p class="muted small">${hist.length} ${hist.length === 1 ? "leitura gravada" : "leituras gravadas"}. Compare o ritmo e as pausas de uma vez para outra.</p>
+      <ol class="board-list read-hist">${hist.slice(0, 12).map((h) => `<li><span class="bt"><b>${h.score}</b> · ${h.wpm} ppm · ${h.pauses ?? "–"} pausas${h.long ? ` (${h.long} longas)` : ""}<br><span class="muted">${new Date(h.t).toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" })} · ${fmtTime(h.span)}</span></span></li>`).join("")}</ol>`
+      : `<p class="muted small">Ouça o texto, depois grave a sua leitura. As suas leituras aparecem aqui, para você ver a evolução.</p>`}`;
+    board.classList.remove("hidden");
   }
 
   // ---- spelling hints for the writing exercise (hover a blank to see the word)
@@ -437,8 +834,14 @@
     }
     card.classList.remove("empty");
     const { sec } = currentSection();
+    card.dataset.mode = sectionMode(sec);
     const best = bestScores()[it.sid];
     const mode = sectionMode(sec);
+    $("#readResult").classList.add("hidden");
+    $("#btnPrev").classList.toggle("hidden", mode === "read");
+    $("#btnNext").classList.toggle("hidden", mode === "read");
+    $("#btnPlay").textContent = mode === "read" ? "▶ Ouvir o texto" : "▶ Ouvir";
+    if (mode === "read") { renderReadCard(sec); return; }
     const label = mode === "write" ? "Exercício" : mode === "answer" ? "Pergunta" : "Frase";
     $("#counter").innerHTML = `${label} ${pos.index + 1} de ${sec.items.length}${best != null && mode !== "answer" ? ` · melhor nota: <b>${best}</b>` : best != null ? " · respondida ✓" : ""}`;
     card.dataset.mode = mode;
@@ -618,6 +1021,7 @@
 
   async function doRecord() {
     if (recognizing) { recognizing.stop(); return; }
+    if (currentMode() === "read") return doReadRecord();
     let it = currentItem();
     if (!it) return;
     if (currentMode() === "write") {
@@ -775,8 +1179,8 @@
     pos.index = i; savePos(); stopAudio(); renderSentence();
   }
 
-  $("#btnPlay").addEventListener("click", () => { const it = currentItem(); it && speak(it.en); });
-  $("#btnSlow").addEventListener("click", () => { const it = currentItem(); it && speak(it.en, true); });
+  $("#btnPlay").addEventListener("click", () => { if (currentMode() === "read") return playReading(false); const it = currentItem(); it && speak(it.en); });
+  $("#btnSlow").addEventListener("click", () => { if (currentMode() === "read") return playReading(true); const it = currentItem(); it && speak(it.en, true); });
   $("#btnRecord").addEventListener("click", doRecord);
   $("#btnRetry").addEventListener("click", doRecord);
   $("#btnPrev").addEventListener("click", () => move(-1));

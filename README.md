@@ -13,6 +13,9 @@ Funciona no **Google Chrome no computador** (o reconhecimento de voz grátis do 
 - **Lições** no estilo do livro *English Wisdom*: Verbs & Grammar → Vocabulary → Idiomatic Expressions →
   Putting It Together, cada lição um pouco mais difícil. As frases são novas, escritas para o app.
   Em **Minhas frases** você adiciona as suas.
+- **Leitura em voz alta** (lições de conversação): ouça o texto inteiro acompanhando a leitura, grave você lendo e receba o feedback:
+  palavras lidas certas, palavras por minuto (comparado com o modelo), pausas e hesitações, com um mapa da sua leitura.
+  Com a avaliação da Microsoft, também nota de pronúncia, fluência, entonação e pausas fora do lugar.
 - **Flashcards**: inglês na frente, português atrás, com revisão espaçada (o que você erra volta mais cedo).
   As palavras que você erra no shadowing vão para os cartões automaticamente, e você pode clicar em qualquer palavra da frase para salvá-la.
 - **Meu Progresso**: média por dia, dias seguidos, frases dominadas e o ranking das palavras que você mais erra.
