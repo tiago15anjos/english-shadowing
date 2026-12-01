@@ -439,7 +439,7 @@
     $("#targetText").classList.remove("blurred");
     ["#btnPlay", "#btnSlow", "#btnRecord"].forEach((b) => $(b).classList.remove("hidden"));
     $("#btnRecord").textContent = "● Gravar minha leitura";
-    $("#hint").textContent = "Dica: clique numa palavra para ouvir e salvar nos flashcards.";
+    $("#hint").textContent = "Dica: clique numa palavra para ouvir a pronúncia.";
     let off = 0;
     $("#targetText").innerHTML = sec.items.map((p, i) => {
       const html = `<p class="para" data-p="${i}">${readSpans(p.en, statuses, marks, off)}</p>`;
@@ -739,7 +739,7 @@
     let cards = "";
     // only real misreadings go to the flashcards (a reading stopped halfway would flood them)
     const toCards = azr && azr.mispronounced.length ? azr.mispronounced.filter((w) => !COMMON_WORDS.has(w)) : acc >= 60 ? missedWords : [];
-    if (settings.autoAdd && toCards.length) {
+    if (false && toCards.length) {
       const added = toCards.slice(0, 6).filter((w) => addCard(w, text.slice(0, 200), ""));
       if (added.length) cards = `<div class="muted small">Enviadas para os flashcards: ${added.map(esc).join(", ")}</div>`;
     }
@@ -874,7 +874,7 @@
       bindWordClicks($("#targetText"), it);
       return;
     }
-    $("#hint").textContent = "Clique numa palavra para ouvir e salvar nos flashcards.";
+    $("#hint").textContent = "Clique numa palavra para ouvir a pronúncia.";
     $("#targetText").innerHTML = wordSpans(it.en);
     $("#targetText").classList.toggle("blurred", settings.hideText);
     $("#targetPt").textContent = it.pt || "";
@@ -925,8 +925,6 @@
     $$(".w", container).forEach((s) => s.addEventListener("click", () => {
       const w = Compare.cleanToken(s.dataset.w);
       if (!w) return;
-      const added = addCard(w, it.en, it.pt);
-      toast(added ? `“${esc(w)}” foi para os flashcards.` : `“${esc(w)}” já está nos flashcards.`);
       speak(w);
     }));
   }
@@ -1105,7 +1103,7 @@
     let missedHtml = "";
     if (r.missed.length) {
       missedHtml = `Para treinar: ${r.missed.map((w) => `<button class="pill" data-w="${esc(w)}">🔊 ${esc(w)}</button>`).join(" ")}`;
-      if (settings.autoAdd) {
+      if (false) {
         const added = r.missed.filter((w) => !COMMON_WORDS.has(w) && addCard(w, it.en, it.pt));
         if (added.length) missedHtml += `<div class="muted small">Enviadas para os flashcards: ${added.map(esc).join(", ")}</div>`;
       }
@@ -1243,7 +1241,27 @@
     return true;
   }
 
-  const dueCards = () => cards.filter((c) => c.due <= Date.now()).sort((a, b) => a.due - b.due);
+  // The deck is made only of the "Verbs and Grammar" lists of the book lessons, with the book's translations.
+  function verbLessons() { return packLessons().filter((l) => (l.verbs || []).length); }
+  function syncVerbCards() {
+    const have = new Map(cards.filter((c) => c.source === "verbs").map((c) => [c.id, c]));
+    let order = 0, changed = false;
+    for (const l of verbLessons()) for (const v of l.verbs) {
+      const id = `v:${l.id}:${v.forms}`;
+      const c = have.get(id);
+      if (c) {
+        if (c.back !== v.pt || c.front !== v.forms || c.order !== order) { c.back = v.pt; c.front = v.forms; c.order = order; changed = true; }
+      } else {
+        cards.push({ id, source: "verbs", lesson: l.id, lessonLabel: `Lesson ${l.number} · ${l.title}`, order, front: v.forms, back: v.pt,
+          example: "", examplePt: "", box: 1, due: Date.now(), created: Date.now(), lapses: 0, reviews: 0 });
+        changed = true;
+      }
+      order++;
+    }
+    if (changed) saveCards();
+  }
+  const deck = () => cards.filter((c) => c.source === "verbs" && (!settings.fcLesson || settings.fcLesson === "all" || c.lesson === settings.fcLesson));
+  const dueCards = () => deck().filter((c) => c.due <= Date.now()).sort((a, b) => a.due - b.due || a.order - b.order);
 
   function updateDueBadge() {
     const n = dueCards().length;
@@ -1253,24 +1271,32 @@
 
   let fcFlipped = false;
   function renderFlashcards() {
+    syncVerbCards();
+    const sel = $("#fcLesson");
+    const lessons = verbLessons();
+    sel.innerHTML = `<option value="all">Todas as lições</option>` + lessons.map((l) => `<option value="${esc(l.id)}">Lesson ${esc(l.number)} · ${esc(l.title)} (${l.verbs.length})</option>`).join("");
+    if (settings.fcLesson && !lessons.some((l) => l.id === settings.fcLesson)) settings.fcLesson = "all";
+    sel.value = settings.fcLesson || "all";
+    const all = deck();
     const due = dueCards();
-    $("#fcStats").textContent = `${due.length} para revisar hoje · ${cards.length} no total`;
-    $("#fcCount").textContent = cards.length;
+    $("#fcStats").textContent = `${due.length} para revisar hoje · ${all.length} no total`;
+    $("#fcCount").textContent = all.length;
     const box = $("#fcReview");
-    if (!cards.length) {
-      box.innerHTML = `<p class="muted">Ainda não há cartões. Eles aparecem quando você erra palavras no Shadowing, quando clica numa palavra da frase, ou quando cria um aqui embaixo.</p>`;
+    if (!all.length) {
+      box.innerHTML = `<p class="muted">Os cartões são os verbos da seção <b>Verbs and Grammar</b> de cada lição do livro. Importe o arquivo das lições em Configurações → Lições do livro e eles aparecem aqui.</p>`;
     } else if (!due.length) {
-      const next = cards.reduce((m, c) => Math.min(m, c.due), Infinity);
+      const next = all.reduce((m, c) => Math.min(m, c.due), Infinity);
       box.innerHTML = `<p class="big">✅ Tudo revisado por hoje!</p><p class="muted">Próxima revisão: ${new Date(next).toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" })}</p>`;
     } else {
       const c = due[0];
       box.innerHTML = `
+        <div class="muted small fc-lesson">${esc(c.lessonLabel || "")} · Verbs and Grammar</div>
         <div class="fc-front">${esc(c.front)} <button class="btn small" id="fcSpeak">🔊</button> <button class="btn small" id="fcSpeakSlow">🐢</button></div>
         ${c.example ? `<div class="fc-example">“${esc(c.example)}” <button class="link" id="fcSpeakEx">🔊 ouvir frase</button></div>` : ""}
         <div id="fcBack" class="${fcFlipped ? "" : "hidden"}">
           <hr>
           ${c.back ? `<div class="fc-back">${esc(c.back)}</div>` : `<div class="muted">Sem tradução ainda. Escreva o significado:</div>`}
-          <input id="fcEditBack" type="text" value="${esc(c.back)}" placeholder="significado em português">
+          <input id="fcEditBack" type="hidden" value="${esc(c.back)}">
           ${c.examplePt ? `<div class="muted">${esc(c.examplePt)}</div>` : ""}
           <div class="controls">
             <button class="btn danger" id="fcWrong">✗ Errei</button>
@@ -1280,8 +1306,9 @@
         </div>
         ${fcFlipped ? "" : `<div class="controls"><button class="btn primary" id="fcFlip">Mostrar resposta</button></div>`}
         <p class="muted small">Caixa ${c.box} de 6 · fale a palavra em voz alta antes de virar.</p>`;
-      $("#fcSpeak").onclick = () => speak(c.front);
-      $("#fcSpeakSlow").onclick = () => speak(c.front, true);
+      const sayForms = c.front.replace(/\s*\/\s*/g, ", ");
+      $("#fcSpeak").onclick = () => speak(sayForms);
+      $("#fcSpeakSlow").onclick = () => speak(sayForms, true);
       if ($("#fcSpeakEx")) $("#fcSpeakEx").onclick = () => speak(c.example);
       if ($("#fcFlip")) $("#fcFlip").onclick = () => { fcFlipped = true; renderFlashcards(); };
       if (fcFlipped) {
@@ -1303,9 +1330,9 @@
   }
 
   function renderCardTable() {
-    const rows = [...cards].sort((a, b) => b.created - a.created);
-    $("#fcTable").innerHTML = `<tr><th>Inglês</th><th>Português</th><th>Caixa</th><th></th></tr>` + rows.map((c) =>
-      `<tr><td>${esc(c.front)}</td><td><input class="inline-edit" data-id="${c.id}" value="${esc(c.back)}"></td><td>${c.box}</td><td><button class="link" data-del="${c.id}">apagar</button></td></tr>`).join("");
+    const rows = [...deck()].sort((a, b) => a.order - b.order);
+    $("#fcTable").innerHTML = `<tr><th>Inglês</th><th>Português (do livro)</th><th>Caixa</th></tr>` + rows.map((c) =>
+      `<tr><td><b>${esc(c.front)}</b><div class="muted small">${esc(c.lessonLabel || "")}</div></td><td>${esc(c.back)}</td><td>${c.box}</td></tr>`).join("");
     $$("#fcTable .inline-edit").forEach((inp) => inp.addEventListener("change", () => {
       const c = cards.find((x) => x.id === inp.dataset.id); if (c) { c.back = inp.value.trim(); saveCards(); }
     }));
@@ -1314,7 +1341,8 @@
     }));
   }
 
-  $("#fcNewAdd").addEventListener("click", () => {
+  $("#fcLesson").addEventListener("change", (e) => { settings.fcLesson = e.target.value; saveSettingsObj(); fcFlipped = false; renderFlashcards(); updateDueBadge(); });
+  $("#fcNewAdd") && $("#fcNewAdd").addEventListener("click", () => {
     const f = $("#fcNewFront").value.trim();
     if (!f) return toast("Escreva a palavra em inglês.");
     if (!addCard(f, $("#fcNewExample").value.trim(), "", $("#fcNewBack").value.trim())) return toast("Esse cartão já existe.");
@@ -1451,7 +1479,7 @@
       const packs = store.get("packs", []).filter((p) => p.name !== d.name);
       packs.unshift({ name: d.name || f.name, lessons: d.lessons });
       store.set("packs", packs);
-      rebuildGlossary();
+      rebuildGlossary(); syncVerbCards();
       pos = { lesson: d.lessons[0].id, section: 0, index: 0 }; savePos();
       renderPackList();
       toast(`${d.lessons.length} lições importadas! Elas aparecem no topo da aba Shadowing.`, 5000);
@@ -1548,6 +1576,7 @@
 
   // ---------------------------------------------------------------- boot
   if (window.speechSynthesis) speechSynthesis.onvoiceschanged = () => {};
+  syncVerbCards();
   updateDueBadge();
   renderShadowing();
 })();

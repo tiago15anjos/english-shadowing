@@ -5,7 +5,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>English Shadowing</title>
-  <link rel="stylesheet" href="css/style.css?v=7">
+  <link rel="stylesheet" href="css/style.css?v=8">
 </head>
 <body>
   <header class="topbar">
@@ -118,20 +118,13 @@
           <span id="fcStats" class="muted"></span>
         </div>
 
+        <div class="fc-filter"><label for="fcLesson" class="muted">Verbos de:</label> <select id="fcLesson"></select></div>
+
         <div id="fcReview" class="card fc-card"></div>
 
-        <details class="card">
-          <summary>➕ Criar um cartão</summary>
-          <div class="form-grid">
-            <input id="fcNewFront" type="text" placeholder="Inglês (frente)">
-            <input id="fcNewBack" type="text" placeholder="Português (verso)">
-            <input id="fcNewExample" type="text" placeholder="Frase de exemplo em inglês (opcional)">
-            <button id="fcNewAdd" class="btn primary">Salvar cartão</button>
-          </div>
-        </details>
 
         <details class="card">
-          <summary>📚 Todos os cartões (<span id="fcCount">0</span>)</summary>
+          <summary><span>📚 Todos os verbos (<span id="fcCount">0</span>)</span></summary>
           <table class="table" id="fcTable"></table>
         </details>
       </div>
@@ -235,7 +228,7 @@
 
         <div class="card">
           <h4>Shadowing</h4>
-          <label class="inline"><input type="checkbox" id="setAutoAdd"> Mandar automaticamente as palavras que errei para os flashcards</label>
+          <input type="checkbox" id="setAutoAdd" class="hidden">
           <label>Nota mínima para considerar a frase "dominada"
             <select id="setPass">
               <option value="70">70%</option>
@@ -261,8 +254,8 @@
 
   <div id="toast" class="toast hidden"></div>
 
-  <script src="js/lessons.js?v=7"></script>
-  <script src="js/compare.js?v=7"></script>
-  <script src="js/app.js?v=7"></script>
+  <script src="js/lessons.js?v=8"></script>
+  <script src="js/compare.js?v=8"></script>
+  <script src="js/app.js?v=8"></script>
 </body>
 </html>
